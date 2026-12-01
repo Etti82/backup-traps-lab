@@ -27,6 +27,10 @@ docker network create bklab >/dev/null
 say "Подготовка: боевой PostgreSQL 17, база shop, 1 000 000 заказов, владелец — роль app"
 docker run -d --name bk-prod --network bklab -e POSTGRES_PASSWORD=lab -e TZ=Europe/Moscow postgres:17 >/dev/null
 pgw bk-prod
+free_mb=$(docker exec bk-prod df -Pm /var/lib/postgresql | awk 'NR==2 {print $4}')
+if [ "${free_mb:-0}" -lt 2048 ]; then
+  echo "ВНИМАНИЕ: у Docker свободно ${free_mb} МБ, стенду нужно около 2 ГБ. Опыты могут упасть с нехваткой места."
+fi
 prod 'psql -U postgres -v ON_ERROR_STOP=1 -q' <<'SQL'
 create role app login password 'app';
 create database shop owner app;
@@ -65,7 +69,7 @@ bash -c "set -o pipefail; pg_dump -U postgres shop 2>/dev/null | gzip > /backup/
 # ---------------------------------------------------------------------------
 say "Опыт 2. Архив -Fc: обрезан (недокачан) и с одним испорченным участком (память, диск)"
 prod '
-cd /backup; pg_dump -U postgres -Fc -f shop.dump shop; S=$(stat -c%s shop.dump)
+cd /backup; pg_dump -U postgres -Fc -f shop.dump shop 2>/tmp/d.err || { echo "СБОЙ СТЕНДА: pg_dump не снял дамп: $(cat /tmp/d.err)"; exit 1; }; S=$(stat -c%s shop.dump)
 head -c $((S*6/10)) shop.dump > cut.dump
 cp shop.dump flip.dump; printf "\xff\xff\xff\xff" | dd of=flip.dump bs=1 seek=$((S/2)) conv=notrunc status=none
 for f in shop cut flip; do
@@ -83,7 +87,7 @@ pgw bk-replica
 docker exec bk-replica psql -U postgres -Atqc "select pg_wal_replay_pause()" >/dev/null
 prod 'psql -U postgres -d shop -Atqc "set role app; insert into orders select 2000000+g, 1, now()-interval \$\$3 days\$\$+g*interval \$\$1 minute\$\$, 100, \$\$new\$\$ from generate_series(1,4000) g"'
 docker exec bk-replica bash -c '
-pg_dump -U postgres -Fc -f /tmp/replica.dump shop; echo "код возврата задания:      $?"
+pg_dump -U postgres -Fc -f /tmp/replica.dump shop 2>/tmp/d.err; echo "код возврата задания:      $? $(head -c 300 /tmp/d.err)"
 echo "файл:                      $(ls -l --time-style=+%F\ %T /tmp/replica.dump | cut -d" " -f5-)"
 pg_restore -f /dev/null /tmp/replica.dump && echo "полное чтение архива:      OK"
 echo "в дампе последний заказ:   $(psql -U postgres -d shop -Atc "select max(created_at)::timestamp(0) from orders")"'
